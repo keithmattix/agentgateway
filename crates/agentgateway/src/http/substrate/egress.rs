@@ -35,7 +35,6 @@ const DEFAULT_CREDENTIAL_CACHE_TTL: Duration = Duration::from_secs(300);
 const INVALID_CERTIFICATE_CACHE_TTL: Duration = Duration::from_secs(5);
 const CREDENTIAL_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 const PREVIEW_HEADER: &str = "ate-preview-allowed";
-const TLS_DESTINATION_DENIED: &str = "actor egress policy denied TLS destination";
 const TOKEN_EXCHANGE_RESPONSE_LIMIT: usize = 1024 * 1024;
 const TOKEN_EXCHANGE_UNKNOWN_EXPIRY_REUSE: Duration = Duration::from_secs(60);
 
@@ -986,26 +985,24 @@ pub(crate) async fn authorize_tls(
 		.local_addr
 		.port();
 	let policy = fetch_policy(&policy.target, client, identity).await?;
-	let mode = match tls_mode(&policy, sni, port) {
-		Err(ProxyError::SubstrateEgressDenied(reason)) if reason == TLS_DESTINATION_DENIED => {
-			if let Some(actor_uid) = identity.actor_uid.as_deref() {
-				let hostname = sni.strip_suffix('.').unwrap_or(sni).to_ascii_lowercase();
-				tracing::warn!(
-					target: "request",
-					{
-						"ate.actor.uid" = actor_uid,
-						"ate.actor.name" = identity.actor_name,
-						"ate.atespace" = identity.atespace,
-						"ate.egress.decision" = "tls-denied",
-						endpoint = %format_args!("{hostname}:{port}"),
-					},
-					"actor egress policy denied TLS destination"
-				);
-			}
-			return Err(ProxyError::SubstrateEgressDenied(reason));
-		},
-		other => other?,
-	};
+	let mode = tls_mode(&policy, sni, port).inspect_err(|_| {
+		let hostname = sni.strip_suffix('.').unwrap_or(sni).to_ascii_lowercase();
+		if valid_hostname(&hostname) {
+			tracing::warn!(
+				target: "request",
+				{
+					"ate.actor.uid" = identity.actor_uid.as_deref(),
+					"ate.actor.name" = identity.actor_name,
+					"ate.atespace" = identity.atespace,
+					"ate.egress.decision" = "denied",
+					"ate.egress.reason" = "no_matching_rule",
+					endpoint = %format_args!("{hostname}:{port}"),
+					protocol = "tls",
+				},
+				"actor egress policy denied TLS destination"
+			);
+		}
+	})?;
 	if mode == EgressTlsMode::Passthrough {
 		connection.insert(DynamicBackendOverride(Target::from((sni, port))));
 	}
@@ -1025,7 +1022,7 @@ fn tls_mode(
 	}
 	let Some(rule) = matching_destination_rule(policy, &sni, port, MatchPhase::ClientHello) else {
 		return Err(ProxyError::SubstrateEgressDenied(
-			TLS_DESTINATION_DENIED.to_owned(),
+			"actor egress policy denied TLS destination".to_owned(),
 		));
 	};
 	Ok(if rule.https.is_some() {
@@ -1233,13 +1230,15 @@ mod tests {
 		let event: serde_json::Value = output
 			.lines()
 			.map(|line| serde_json::from_str(line).unwrap())
-			.find(|event: &serde_json::Value| event["fields"]["ate.egress.decision"] == "tls-denied")
+			.find(|event: &serde_json::Value| event["fields"]["ate.egress.decision"] == "denied")
 			.unwrap();
 		assert_eq!(event["fields"]["ate.actor.uid"], "uid-1");
 		assert_eq!(event["fields"]["ate.actor.name"], "my-actor");
 		assert_eq!(event["fields"]["ate.atespace"], "demo");
-		assert_eq!(event["fields"]["ate.egress.decision"], "tls-denied");
+		assert_eq!(event["fields"]["ate.egress.decision"], "denied");
+		assert_eq!(event["fields"]["ate.egress.reason"], "no_matching_rule");
 		assert_eq!(event["fields"]["endpoint"], "blocked.example:443");
+		assert_eq!(event["fields"]["protocol"], "tls");
 	}
 
 	#[tokio::test]
