@@ -35,6 +35,7 @@ const DEFAULT_CREDENTIAL_CACHE_TTL: Duration = Duration::from_secs(300);
 const INVALID_CERTIFICATE_CACHE_TTL: Duration = Duration::from_secs(5);
 const CREDENTIAL_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 const PREVIEW_HEADER: &str = "ate-preview-allowed";
+const TLS_DESTINATION_DENIED: &str = "actor egress policy denied TLS destination";
 const TOKEN_EXCHANGE_RESPONSE_LIMIT: usize = 1024 * 1024;
 const TOKEN_EXCHANGE_UNKNOWN_EXPIRY_REUSE: Duration = Duration::from_secs(60);
 
@@ -985,7 +986,26 @@ pub(crate) async fn authorize_tls(
 		.local_addr
 		.port();
 	let policy = fetch_policy(&policy.target, client, identity).await?;
-	let mode = tls_mode(&policy, sni, port)?;
+	let mode = match tls_mode(&policy, sni, port) {
+		Err(ProxyError::SubstrateEgressDenied(reason)) if reason == TLS_DESTINATION_DENIED => {
+			if let Some(actor_uid) = identity.actor_uid.as_deref() {
+				let hostname = sni.strip_suffix('.').unwrap_or(sni).to_ascii_lowercase();
+				tracing::warn!(
+					target: "request",
+					{
+						"ate.actor.uid" = actor_uid,
+						"ate.actor.name" = identity.actor_name,
+						"ate.atespace" = identity.atespace,
+						"ate.egress.decision" = "tls-denied",
+						endpoint = %format_args!("{hostname}:{port}"),
+					},
+					"actor egress policy denied TLS destination"
+				);
+			}
+			return Err(ProxyError::SubstrateEgressDenied(reason));
+		},
+		other => other?,
+	};
 	if mode == EgressTlsMode::Passthrough {
 		connection.insert(DynamicBackendOverride(Target::from((sni, port))));
 	}
@@ -1005,7 +1025,7 @@ fn tls_mode(
 	}
 	let Some(rule) = matching_destination_rule(policy, &sni, port, MatchPhase::ClientHello) else {
 		return Err(ProxyError::SubstrateEgressDenied(
-			"actor egress policy denied TLS destination".to_owned(),
+			TLS_DESTINATION_DENIED.to_owned(),
 		));
 	};
 	Ok(if rule.https.is_some() {
@@ -1150,6 +1170,77 @@ mod tests {
 
 	use super::*;
 	use crate::test_helpers::{ateapimock, credprovidermock, policy_client};
+
+	#[tokio::test]
+	async fn denied_tls_destination_logs_actor_uid_and_endpoint() {
+		#[derive(Clone)]
+		struct DenyAll;
+
+		#[async_trait::async_trait]
+		impl ateapimock::Handler for DenyAll {
+			async fn get_actor_egress_policy(
+				&mut self,
+				_request: &protos::ateapi::GetActorEgressPolicyRequest,
+			) -> Result<protos::ateapi::EgressPolicy, tonic::Status> {
+				Ok(protos::ateapi::EgressPolicy::default())
+			}
+		}
+
+		#[derive(Clone)]
+		struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+		impl std::io::Write for LogWriter {
+			fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+				self.0.lock().unwrap().extend_from_slice(buf);
+				Ok(buf.len())
+			}
+
+			fn flush(&mut self) -> std::io::Result<()> {
+				Ok(())
+			}
+		}
+
+		let api = ateapimock::AteApiMock::new(|| DenyAll).spawn().await;
+		let resolution: EgressActorResolution = serde_json::from_value(serde_json::json!({
+			"host": api.address.to_string()
+		}))
+		.unwrap();
+		let mut connection = Extension::new();
+		connection.insert(ActorIdentity {
+			atespace: "demo".into(),
+			actor_name: "my-actor".into(),
+			actor_uid: Some("uid-1".into()),
+		});
+		connection.insert(resolution);
+		connection.insert(TCPConnectionInfo {
+			peer_addr: "127.0.0.1:12345".parse().unwrap(),
+			local_addr: "192.0.2.1:443".parse().unwrap(),
+			start: Instant::now(),
+			raw_peer_addr: None,
+		});
+		let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+		let writer = LogWriter(logs.clone());
+		let subscriber = tracing_subscriber::fmt()
+			.json()
+			.without_time()
+			.with_writer(move || writer.clone())
+			.finish();
+		let _guard = tracing::subscriber::set_default(subscriber);
+
+		let result = authorize_tls(&policy_client(), &mut connection, "blocked.example").await;
+		assert!(matches!(result, Err(ProxyError::SubstrateEgressDenied(_))));
+		let output = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+		let event: serde_json::Value = output
+			.lines()
+			.map(|line| serde_json::from_str(line).unwrap())
+			.find(|event: &serde_json::Value| event["fields"]["ate.egress.decision"] == "tls-denied")
+			.unwrap();
+		assert_eq!(event["fields"]["ate.actor.uid"], "uid-1");
+		assert_eq!(event["fields"]["ate.actor.name"], "my-actor");
+		assert_eq!(event["fields"]["ate.atespace"], "demo");
+		assert_eq!(event["fields"]["ate.egress.decision"], "tls-denied");
+		assert_eq!(event["fields"]["endpoint"], "blocked.example:443");
+	}
 
 	#[tokio::test]
 	async fn actor_credential_minting_times_out_when_response_body_stalls() {
