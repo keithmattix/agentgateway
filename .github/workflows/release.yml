@@ -47,24 +47,28 @@ env:
 
 jobs:
   setup:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/keithmattix/agentgateway-release'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      # Help debug what exact was input for this since Github doesn't expose it.
-      - name: Output Inputs
-        run: echo "${{ toJSON(github.event.inputs) }}"
-      - name: Set canonical VERSION
+      - name: Validate fork prerelease
         id: version
+        env:
+          VERSION: ${{ inputs.version }}
+          EXTRA_HELM_TAG: ${{ inputs.extra_helm_tag }}
         run: |
-          # Determine version source
-          if [ -n "${{ inputs.version }}" ]; then
-            VERSION="${{ inputs.version }}"
-          else
-            VERSION="${{ github.ref_name }}"
-          fi
-          # Always strip 'v' prefix if present
           VERSION="${VERSION#v}"
+          pattern='^[0-9]+[.][0-9]+[.][0-9]+-[a-zA-Z][a-zA-Z0-9-]*([.][a-zA-Z0-9-]+)*$'
+          if [[ ! "$VERSION" =~ $pattern || ( -n "$EXTRA_HELM_TAG" && ! "$EXTRA_HELM_TAG" =~ $pattern ) ]]; then
+            echo "::error::Use a prerelease version such as 0.0.0-adx.1"
+            exit 1
+          fi
+          refs=$(git ls-remote --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/v$VERSION")
+          if [[ -n "$refs" ]]; then
+            echo "::error::Tag v$VERSION already exists"
+            exit 1
+          fi
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
           echo "Canonical VERSION: ${VERSION}"
 
@@ -80,9 +84,9 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            os: blacksmith-8vcpu-ubuntu-2404
+            os: ubuntu-24.04
           - platform: linux/arm64
-            os: blacksmith-8vcpu-ubuntu-2404-arm
+            os: ubuntu-24.04-arm
     env:
       VERSION: ${{ needs.setup.outputs.version }}
     steps:
@@ -210,10 +214,10 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            os: blacksmith-8vcpu-ubuntu-2404
+            os: ubuntu-24.04
             goarch: amd64
           - platform: linux/arm64
-            os: blacksmith-8vcpu-ubuntu-2404-arm
+            os: ubuntu-24.04-arm
             goarch: arm64
     defaults:
       run:
@@ -387,13 +391,15 @@ jobs:
         run: echo "${{ secrets.GITHUB_TOKEN }}" | ./tools/helm registry login ghcr.io -u ${{ github.repository_owner }} --password-stdin
 
       - name: Push helm charts
-        run: make -C controller release-charts
+        run: |
+          sed -i "s|registry: cr.agentgateway.dev$|registry: $IMAGE_REGISTRY|" controller/install/helm/{agentgateway,agentgateway-standalone}/values.yaml
+          make -C controller release-charts
         env:
           IMAGE_REGISTRY: ${{ env.CHART_REGISTRY_IMAGE_BASE }}
           EXTRA_HELM_TAG: ${{ inputs.extra_helm_tag }}
 
   build:
-    if: ${{ github.event_name != 'workflow_call' && (github.event_name == 'push' || ! github.event.inputs.skip_gh_release) }}
+    if: ${{ github.event_name != 'workflow_call' && (github.event_name == 'push' || ! inputs.skip_gh_release) }}
     needs:
       - setup
     runs-on: ${{ matrix.os }}
@@ -404,10 +410,10 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: blacksmith-8vcpu-ubuntu-2404
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             name: linux
-          - os: blacksmith-8vcpu-ubuntu-2404-arm
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             # arm64 musl fails with jemalloc: https://github.com/tikv/jemallocator/issues/146
             extra_cargo_args: "--no-default-features --features agentgateway-app/mimalloc,agentgateway-app/crypto-aws-lc"
@@ -452,7 +458,7 @@ jobs:
           target/${{ matrix.target }}/release/agentgateway.exe
 
   build-agctl:
-    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_call' || ! github.event.inputs.skip_gh_release }}
+    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_call' || ! inputs.skip_gh_release }}
     needs:
       - setup
     runs-on: ubuntu-24.04
@@ -489,7 +495,7 @@ jobs:
         if-no-files-found: error
 
   release:
-    if: ${{ github.event_name != 'workflow_call' && (github.event_name == 'push' || ! github.event.inputs.skip_gh_release) }}
+    if: ${{ github.event_name != 'workflow_call' && (github.event_name == 'push' || ! inputs.skip_gh_release) }}
     needs:
     - setup
     - push-image
@@ -497,7 +503,7 @@ jobs:
     - push-helm-charts
     - build
     - build-agctl
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
@@ -537,28 +543,22 @@ jobs:
         files: |
           outputs/agentgateway-*
           outputs/agctl-*
-        tag_name: ${{ github.ref_name }}
-        prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
-        generate_release_notes: true
+        tag_name: v${{ env.VERSION }}
+        target_commitish: ${{ github.sha }}
+        prerelease: true
+        make_latest: 'false'
         body: |
-          🎉 Welcome to the ${{ env.VERSION }} release of the agentgateway project!
-
-          ## Artifacts
+          Fork prerelease built from ${{ github.sha }}.
 
           **Docker images** are available:
-          * `cr.agentgateway.dev/agentgateway:v${{ env.VERSION }}`
-          * `cr.agentgateway.dev/controller:v${{ env.VERSION }}`
+          * `${{ env.CHART_REGISTRY_IMAGE_BASE }}/agentgateway:v${{ env.VERSION }}`
+          * `${{ env.CHART_REGISTRY_IMAGE_BASE }}/controller:v${{ env.VERSION }}`
 
           **Helm charts** are available:
-          * `cr.agentgateway.dev/charts/agentgateway:v${{ env.VERSION }}`
-          * `cr.agentgateway.dev/charts/agentgateway-crds:v${{ env.VERSION }}`
-          * `cr.agentgateway.dev/charts/agentgateway-standalone:v${{ env.VERSION }}`
+          * `${{ env.CHART_REGISTRY_IMAGE_BASE }}/charts/agentgateway:v${{ env.VERSION }}`
+          * `${{ env.CHART_REGISTRY_IMAGE_BASE }}/charts/agentgateway-crds:v${{ env.VERSION }}`
+          * `${{ env.CHART_REGISTRY_IMAGE_BASE }}/charts/agentgateway-standalone:v${{ env.VERSION }}`
 
           **Binaries** for `agentgateway` and the `agctl` CLI are available below.
-
-          ## Quick Start
-
-          Follow the [Kubernetes](https://agentgateway.dev/docs/kubernetes/latest/documentation/quickstart/) or [Standalone](https://agentgateway.dev/docs/standalone/latest/documentation/quickstart/) quick start guide to get started!
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      if: startsWith(github.ref, 'refs/tags/')
